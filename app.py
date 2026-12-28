@@ -44,9 +44,18 @@ def init_db():
           id INTEGER PRIMARY KEY, date TEXT NOT NULL, month TEXT NOT NULL,
           amount REAL NOT NULL, description TEXT NOT NULL DEFAULT 'Repasse da esposa'
         );
+        CREATE TABLE IF NOT EXISTS wife_loans (
+          id INTEGER PRIMARY KEY, date TEXT NOT NULL, month TEXT NOT NULL,
+          amount REAL NOT NULL CHECK(amount > 0), description TEXT NOT NULL DEFAULT 'Empréstimo para esposa',
+          transaction_id INTEGER UNIQUE REFERENCES transactions(id) ON DELETE CASCADE
+        );
         CREATE TABLE IF NOT EXISTS card_cycles (
           month TEXT PRIMARY KEY, start_date TEXT NOT NULL, close_date TEXT NOT NULL,
           payment_date TEXT NOT NULL, opening_balance REAL NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS card_payments (
+          month TEXT PRIMARY KEY, date TEXT NOT NULL, amount REAL NOT NULL CHECK(amount > 0),
+          transaction_id INTEGER NOT NULL UNIQUE REFERENCES transactions(id) ON DELETE CASCADE
         );
         CREATE TABLE IF NOT EXISTS apartment_entries (
           id INTEGER PRIMARY KEY, date TEXT NOT NULL, source TEXT NOT NULL,
@@ -60,6 +69,9 @@ def init_db():
         CREATE TABLE IF NOT EXISTS apartment_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         """)
         apartment_columns = {r["name"] for r in con.execute("PRAGMA table_info(apartment_entries)")}
+        wife_loan_columns = {r["name"] for r in con.execute("PRAGMA table_info(wife_loans)")}
+        if "transaction_id" not in wife_loan_columns:
+            con.execute("ALTER TABLE wife_loans ADD COLUMN transaction_id INTEGER REFERENCES transactions(id) ON DELETE CASCADE")
         for name, declaration in (("category", "TEXT NOT NULL DEFAULT 'Outros'"), ("plan", "TEXT NOT NULL DEFAULT ''"), ("reference", "TEXT NOT NULL DEFAULT ''"), ("balance_after", "REAL")):
             if name not in apartment_columns: con.execute(f"ALTER TABLE apartment_entries ADD COLUMN {name} {declaration}")
         if "category" not in apartment_columns:
@@ -93,11 +105,13 @@ def state():
         tx = rowdicts(con.execute("SELECT * FROM transactions ORDER BY date DESC,id DESC LIMIT 500"))
         bills = rowdicts(con.execute("SELECT * FROM bills ORDER BY month DESC,due_day,name"))
         transfers = rowdicts(con.execute("SELECT * FROM transfers ORDER BY date DESC,id DESC LIMIT 200"))
+        wife_loans = rowdicts(con.execute("SELECT w.*,t.kind AS payment_kind FROM wife_loans w LEFT JOIN transactions t ON t.id=w.transaction_id ORDER BY w.date DESC,w.id DESC LIMIT 200"))
         cycles = rowdicts(con.execute("SELECT * FROM card_cycles ORDER BY month DESC LIMIT 24"))
+        card_payments = rowdicts(con.execute("SELECT * FROM card_payments ORDER BY month DESC"))
         alltx = rowdicts(con.execute("SELECT * FROM transactions"))
         apartment_entries = rowdicts(con.execute("SELECT * FROM apartment_entries ORDER BY date DESC,id DESC"))
         apartment_settings = {r["key"]:r["value"] for r in con.execute("SELECT * FROM apartment_settings")}
-    return {"today":today,"settings":settings,"transactions":tx,"bills":bills,"transfers":transfers,"cycles":cycles,"allTransactions":alltx,"apartmentEntries":apartment_entries,"apartmentSettings":apartment_settings}
+    return {"today":today,"settings":settings,"transactions":tx,"bills":bills,"transfers":transfers,"wifeLoans":wife_loans,"cycles":cycles,"cardPayments":card_payments,"allTransactions":alltx,"apartmentEntries":apartment_entries,"apartmentSettings":apartment_settings}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -121,8 +135,9 @@ class Handler(BaseHTTPRequestHandler):
         ctype="text/html; charset=utf-8" if target.suffix==".html" else "text/javascript; charset=utf-8" if target.suffix==".js" else "text/css; charset=utf-8"
         return self.send(200,target.read_bytes(),ctype)
     def do_POST(self):
-        path=urlparse(self.path).path; data=self.json_body()
+        path=urlparse(self.path).path
         try:
+            data=self.json_body()
             with db() as con:
                 if path=="/api/transactions":
                     con.execute("INSERT INTO transactions(date,description,kind,amount,status,category,installments) VALUES(?,?,?,?,?,?,?)",(data["date"],data["description"],data["kind"],float(data["amount"]),data.get("status","actual"),data.get("category",""),int(data.get("installments",1))))
@@ -138,8 +153,28 @@ class Handler(BaseHTTPRequestHandler):
                     con.execute("UPDATE bills SET paid=amount WHERE id=?",(int(data["id"]),))
                 elif path=="/api/transfers":
                     con.execute("INSERT INTO transfers(date,month,amount,description) VALUES(?,?,?,?)",(data["date"],data["month"],float(data["amount"]),data.get("description","Repasse da esposa")))
+                elif path=="/api/wife-loans":
+                    amount=float(data["amount"])
+                    if amount<=0: return self.send(400,json.dumps({"error":"Informe um valor maior que zero"},ensure_ascii=False))
+                    kind=data.get("kind","expense")
+                    if kind not in ("expense","card"): return self.send(400,json.dumps({"error":"Escolha saída em dinheiro ou compra no cartão"},ensure_ascii=False))
+                    description=data.get("description") or "Empréstimo para esposa"
+                    cur=con.execute("INSERT INTO transactions(date,description,kind,amount,status,category,installments) VALUES(?,?,?,?,'actual','Empréstimo para esposa',1)",(data["date"],description,kind,amount))
+                    con.execute("INSERT INTO wife_loans(date,month,amount,description,transaction_id) VALUES(?,?,?,?,?)",(data["date"],data["month"],amount,description,cur.lastrowid))
                 elif path=="/api/cycles":
                     con.execute("INSERT INTO card_cycles(month,start_date,close_date,payment_date,opening_balance) VALUES(?,?,?,?,?) ON CONFLICT(month) DO UPDATE SET start_date=excluded.start_date,close_date=excluded.close_date,payment_date=excluded.payment_date,opening_balance=excluded.opening_balance",(data["month"],data["start_date"],data["close_date"],data["payment_date"],float(data.get("opening_balance",0))))
+                elif path=="/api/card-payments":
+                    month=data["month"]; paid_date=data["date"]; amount=float(data["amount"])
+                    if len(month)!=7 or amount<=0: return self.send(400,json.dumps({"error":"Informe o mês e um valor de pagamento maior que zero"},ensure_ascii=False))
+                    if paid_date>date.today().isoformat(): return self.send(400,json.dumps({"error":"A data do pagamento não pode estar no futuro"},ensure_ascii=False))
+                    existing=con.execute("SELECT transaction_id FROM card_payments WHERE month=?",(month,)).fetchone()
+                    description=f"Pagamento da fatura do cartão · {month}"
+                    if existing:
+                        con.execute("UPDATE transactions SET date=?,amount=?,description=?,kind='expense',status='actual',category='Cartão de crédito' WHERE id=?",(paid_date,amount,description,existing["transaction_id"]))
+                        con.execute("UPDATE card_payments SET date=?,amount=? WHERE month=?",(paid_date,amount,month))
+                    else:
+                        cur=con.execute("INSERT INTO transactions(date,description,kind,amount,status,category,installments) VALUES(?,?, 'expense',?,'actual','Cartão de crédito',1)",(paid_date,description,amount))
+                        con.execute("INSERT INTO card_payments(month,date,amount,transaction_id) VALUES(?,?,?,?)",(month,paid_date,amount,cur.lastrowid))
                 elif path=="/api/settings":
                     for k,v in data.items(): con.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(k,str(v)))
                 elif path=="/api/apartment/settings":
@@ -152,18 +187,24 @@ class Handler(BaseHTTPRequestHandler):
                         con.execute("INSERT INTO apartment_entries(date,source,objective,category,plan,installment_number,installment_total,reference,balance_after,nominal_amount,corrected_amount,notes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",values)
                 else: return self.send(404,json.dumps({"error":"Endpoint não encontrado"}))
             return self.send(200,json.dumps({"ok":True}))
-        except (KeyError,ValueError,sqlite3.Error) as e: return self.send(400,json.dumps({"error":str(e)},ensure_ascii=False))
+        except KeyError as e: return self.send(400,json.dumps({"error":f"Campo obrigatório ausente: {e.args[0]}"},ensure_ascii=False))
+        except (TypeError,ValueError,sqlite3.Error) as e: return self.send(400,json.dumps({"error":f"Dados inválidos: {e}"},ensure_ascii=False))
     def do_DELETE(self):
         p=urlparse(self.path).path.split("/")
-        tables={"transactions":"transactions","bills":"bills","transfers":"transfers","apartment":"apartment_entries"}
+        tables={"transactions":"transactions","bills":"bills","transfers":"transfers","wife-loans":"wife_loans","apartment":"apartment_entries"}
         try:
             if len(p)==4 and p[2] in tables:
-                with db() as con: con.execute(f"DELETE FROM {tables[p[2]]} WHERE id=?",(int(p[3]),))
+                with db() as con:
+                    if p[2]=="wife-loans":
+                        row=con.execute("SELECT transaction_id FROM wife_loans WHERE id=?",(int(p[3]),)).fetchone()
+                        if row and row["transaction_id"]: con.execute("DELETE FROM transactions WHERE id=?",(row["transaction_id"],))
+                        else: con.execute("DELETE FROM wife_loans WHERE id=?",(int(p[3]),))
+                    else: con.execute(f"DELETE FROM {tables[p[2]]} WHERE id=?",(int(p[3]),))
             elif len(p)==4 and p[2]=="cycles":
                 with db() as con: con.execute("DELETE FROM card_cycles WHERE month=?",(p[3],))
             else: return self.send(404,"{}")
             return self.send(200,"{\"ok\":true}")
-        except ValueError: return self.send(400,"{}")
+        except (ValueError,sqlite3.Error): return self.send(400,json.dumps({"error":"Não foi possível excluir o registro"},ensure_ascii=False))
 
 
 if __name__=="__main__":
