@@ -18,5 +18,5 @@ html[data-theme=dark] .apt-intro{background:linear-gradient(120deg,#22382e,#1c25
 html[data-theme=dark] .apt-category-fields{background:#17201c;border-color:var(--line)}html[data-theme=dark] .apt-category-badge{background:#22382e;color:#8fe0b7}html[data-theme=dark] .apt-total-row td{background:#22382e}
 
 html[data-theme=dark] .apt-category-choice{background:#17201c;border-color:var(--line)}html[data-theme=dark] .apt-category-choice:has(input:checked){background:#22382e;border-color:var(--green);color:#8fe0b7}html[data-theme=dark] .apt-month-track{background:#31413a}
-html[data-theme=dark] .apt-category-choice{background:#17201c;border-color:var(--line)}html[data-theme=dark] .apt-category-choice:has(input:checked){background:#22382e;border-color:var(--green);color:#8fe0b7}html[data-theme=dark] .apt-month-track{background:#31413a}
+html[data-theme=dark]{--surface:#1c2521}
 html[data-theme=dark] .apt-category-choice:has(input:checked){box-shadow:0 0 0 1px #65c99f55}html[data-theme=dark] .apt-objective-track{background:#31413a}
